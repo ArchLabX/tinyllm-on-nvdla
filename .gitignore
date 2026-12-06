@@ -1,3 +1,5 @@
-# .gitignore
+# Compiled program
 build/
-models/*.bin
+
+# Model and tokenizer files (use 'make models' to download them)
+models/
