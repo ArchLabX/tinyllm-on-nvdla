@@ -19,9 +19,10 @@ NVDLA_VP := external/nvdla-vp
 # NVDLA header folders in the nvdla-sw submodule
 KMD_INC := $(NVDLA_SW)/kmd/port/linux/include
 FW_INC  := $(NVDLA_SW)/kmd/firmware/include
+NV_INC := $(NVDLA_SW)/kmd/include
 
 # -static is necessary: the guest has a different C library from the host.
-CFLAGS       := -O2 -Wall -static -I$(KMD_INC) -I$(FW_INC)
+CFLAGS       := -O2 -Wall -static -I$(KMD_INC) -I$(FW_INC) -I$(NV_INC)
 EXTRA_CFLAGS ?=
 LDFLAGS      := -lm
 
@@ -52,8 +53,10 @@ check-submodules:
 		echo "Run 'make submodules' first."; \
 		exit 1; }
 
+# Get only the first level of submodules. Do not add --recursive:
+# the nested QEMU submodules in nvdla-vp use git:// servers that are not available.
 submodules:
-	git submodule update --init --recursive
+	git submodule update --init
 
 models: $(MODEL_DIR)/stories15M.bin $(MODEL_DIR)/tokenizer.bin
 
