@@ -1,17 +1,20 @@
 /* Inference for Llama-2 Transformer model in pure C */
 
-//sudo docker run -it --rm -v /home/gautham/Coding/RTask:/usr/local/nvdla/host -w /usr/local/nvdla nvdla/vp /bin/bash
+//sudo docker run -it --rm \
+    -v "$(pwd)":/usr/local/nvdla/host \
+    -w /usr/local/nvdla \
+    nvdla/vp /bin/bash
 // export SC_SIGNAL_WRITE_CHECK=DISABLE && aarch64_toplevel -c aarch64_nvdla.lua
 // root
 // nvdla
 // mount -t 9p -o trans=virtio r /mnt && insmod /mnt/drm.ko && insmod /mnt/opendla_1.ko && dmesg -n 3
-// cd /mnt/host/build && ./run stories15M.bin -n 4 -i "Once"
+// cd /mnt/host/models && ../build/run stories15M.bin -t 0 -n 4 -i "Once"
 
 #ifndef __packed
 #define __packed __attribute__((__packed__))
 #endif
 
-
+// test
 
 #ifndef __aligned
 #define __aligned(x) __attribute__((__aligned__(x)))
@@ -101,47 +104,10 @@ typedef struct {
 // forward declaration
 struct nvdla_buf{
     uint32_t handle;
+    uint32_t GEM_handle;
     void *ptr;
     size_t size;
 };
-static int dma_buf_sync(int fd, uint64_t flags)
-{
-    struct dma_buf_sync sync = {
-        .flags = flags
-    };
-
-    int ret;
-
-    do {
-        ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-    } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
-
-    if (ret < 0) {
-        fprintf(stderr,
-            "DMA_BUF_IOCTL_SYNC failed: fd=%d flags=0x%llx: %s\n",
-            fd,
-            (unsigned long long)flags,
-            strerror(errno));
-        return -1;
-    }
-
-    return 0;
-}
-
-static void dma_buf_sync_or_die(
-    const struct nvdla_buf *buf,
-    uint64_t flags,
-    const char *name)
-{
-    // IMPORTANT:
-    // Currently buf->handle contains the exported DMA-BUF FD,
-    // not the original NVDLA GEM handle.
-
-    if (dma_buf_sync((int)buf->handle, flags) < 0) {
-        fprintf(stderr, "DMA synchronization failed for %s\n", name);
-        exit(EXIT_FAILURE);
-    }
-}
 int mem_fd;
 int drm_fd;
 struct nvdla_buf net_buf, dep_buf, op_buf, surf_buf, input_buf, output_buf;
@@ -152,7 +118,6 @@ struct dla_conv_op_desc *conv_op_desc;
 struct dla_sdp_op_desc *sdp_op_desc;
 struct dla_conv_surface_desc *conv_surf;
 struct dla_sdp_surface_desc *sdp_surf;
-static int g_flush = 0;   // put this above matmul
 int nvdla_alloc_buf(int drm_fd, size_t size, struct nvdla_buf *out);
 struct weight_cache_entry {
         const float *orig_w_ptr;
@@ -202,14 +167,7 @@ static int w_cache_count = 0;
 #define NVDLA_CHANNEL_TILE       64
 #define NVDLA_WEIGHT_ROT_BYTES   512
 
-static size_t pack_weights_fp16(
-    const float *W,
-    uint16_t *dst,
-    int d,
-    int n)
-{
-    if (!W || !dst || d <= 0 || n <= 0)
-        return 0;
+static size_t pack_weights_fp16(const float *W, uint16_t *dst, int d, int n)                                                    {
 
     // Match the existing descriptor's 32-channel padding.
     size_t n_pad = ((size_t)n + 31) / 32 * 32;
@@ -292,13 +250,6 @@ struct nvdla_buf *get_packed_weights(
         fprintf(stderr, "Weight allocation failed\n");
         exit(EXIT_FAILURE);
     }
-
-    dma_buf_sync_or_die(
-        buf,
-        DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE,
-        "weights START"
-    );
-
     size_t actual = pack_weights_fp16(
         w, (uint16_t *)buf->ptr, d, n
     );
@@ -307,13 +258,6 @@ struct nvdla_buf *get_packed_weights(
         fprintf(stderr, "Packed weight size mismatch\n");
         exit(EXIT_FAILURE);
     }
-
-    dma_buf_sync_or_die(
-        buf,
-        DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE,
-        "weights END"
-    );
-
     w_cache[w_cache_count].orig_w_ptr = w;
     w_cache_count++;
 
@@ -407,6 +351,14 @@ static void init_descs(void) {
     net_desc->num_operations         = 2;
     net_desc->num_addresses          = 7;
     net_desc->num_rois               = 1;
+}
+
+// utilities: time
+long time_in_ms() {
+    // return time in milliseconds, for benchmarking the model speed
+    struct timespec time;
+    clock_gettime(CLOCK_REALTIME, &time);
+    return time.tv_sec * 1000 + time.tv_nsec / 1000000;
 }
 void malloc_run_state(RunState* s, Config* p) {
     // we calloc instead of malloc to keep valgrind happy
@@ -559,17 +511,6 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
     }
     // Fallback to CPU for vocab classifier layer (d = 32000 > NVDLA's 8192 channel limit)
     // Begin CPU writes to all four descriptor buffers.
-    dma_buf_sync_or_die(&net_buf,
-        DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, "net START");
-
-    dma_buf_sync_or_die(&dep_buf,
-        DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, "dep START");
-
-    dma_buf_sync_or_die(&op_buf,
-        DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, "op START");
-
-    dma_buf_sync_or_die(&surf_buf,
-        DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, "surf START");
     init_descs();
     reset_dep_graph();
     
@@ -602,37 +543,13 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
     sdp_surf->x2_data  = unused_cube;
     sdp_surf->y_data   = unused_cube;
     // Finish CPU writes before submitting descriptors to NVDLA.
-    dma_buf_sync_or_die(&net_buf,
-        DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, "net END");
-
-    dma_buf_sync_or_die(&dep_buf,
-        DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, "dep END");
-
-    dma_buf_sync_or_die(&op_buf,
-        DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, "op END");
-
-    dma_buf_sync_or_die(&surf_buf,
-        DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, "surf END");
     struct nvdla_buf *w_buf = get_packed_weights(w, d, n);
 
 
     uint16_t *in_fp16 = (uint16_t *)input_buf.ptr;
-
-    dma_buf_sync_or_die(
-        &input_buf,
-        DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE,
-        "input START"
-    );
-
     for (int i = 0; i < n; i++) {
         in_fp16[i] = float_to_fp16(x[i]);
     }
-
-    dma_buf_sync_or_die(
-        &input_buf,
-        DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE,
-        "input END"
-    );
     // ...
     struct nvdla_mem_handle address_list[] = {
         { .handle = net_buf.handle,    .offset = 0 }, // 0: net_desc
@@ -655,30 +572,21 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
         .flags     = 0,
         .version   = 0,
     };
+    printf("NVDLA: %ld\n",time_in_ms());
+    
 
     if (ioctl(drm_fd, DRM_IOCTL_NVDLA_SUBMIT, &submit) < 0) {
         perror("DRM_IOCTL_NVDLA_SUBMIT failed");
         exit(1);
     }
+    printf("NVDLA: %ld\n",time_in_ms());
 
     uint16_t *out_fp16 = (uint16_t *)output_buf.ptr;
 
     // NVDLA must have completed its output writes before this point.
-    dma_buf_sync_or_die(
-        &output_buf,
-        DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
-        "output START"
-    );
-
     for (int i = 0; i < d; i++) {
         xout[i] = fp16_to_float(out_fp16[i]);
     }
-
-    dma_buf_sync_or_die(
-        &output_buf,
-        DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
-        "output END"
-    );
 }
 
 
@@ -711,6 +619,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         s->v = s->value_cache + loff + pos * kv_dim;
 
         // qkv matmuls for this position
+        printf("Wq: 288x288\n");
         matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
         matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
         matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);
@@ -785,6 +694,7 @@ float* forward(Transformer* transformer, int token, int pos) {
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
+        printf("W1: 768x288");
         matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
         matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
 
@@ -811,7 +721,13 @@ float* forward(Transformer* transformer, int token, int pos) {
     rmsnorm(x, x, w->rms_final_weight, dim);
 
     // classifier into logits
+    printf("Classifier: %ld\n",time_in_ms());
+
+
     matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    printf("Classifier: %ld\n",time_in_ms());
+
+
     return s->logits;
 }
 
@@ -1168,14 +1084,9 @@ int sample(Sampler* sampler, float* logits) {
 }
 
 // ----------------------------------------------------------------------------
-// utilities: time
 
-long time_in_ms() {
-    // return time in milliseconds, for benchmarking the model speed
-    struct timespec time;
-    clock_gettime(CLOCK_REALTIME, &time);
-    return time.tv_sec * 1000 + time.tv_nsec / 1000000;
-}
+
+
 
 // ----------------------------------------------------------------------------
 // generation loop
@@ -1384,7 +1295,8 @@ int nvdla_alloc_buf(int drm_fd, size_t size, struct nvdla_buf *out) {
     void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, map_args.offset);
     if (ptr == MAP_FAILED) return 1;
 
-    out->handle = prime.fd; // <--- Store the dma_buf FD here!
+    out->handle = prime.fd;
+    out->GEM_handle = prime.handle;
     out->ptr    = ptr;
     out->size   = size;
     return 0;
@@ -1517,14 +1429,14 @@ int main(int argc, char *argv[]) {
     for (int i = 0; i < 6; i++) {
         munmap(all_bufs[i]->ptr, all_bufs[i]->size);
         close(all_bufs[i]->handle);
-        struct nvdla_gem_destroy_args destroy = { .handle = all_bufs[i]->handle };
+        struct nvdla_gem_destroy_args destroy = { .handle = all_bufs[i]->GEM_handle };
         ioctl(drm_fd, DRM_IOCTL_NVDLA_GEM_DESTROY, &destroy);
     }
 
     for (int i = 0; i < w_cache_count; i++) {
         munmap(w_cache[i].packed_buf.ptr, w_cache[i].packed_buf.size);
         close(w_cache[i].packed_buf.handle);
-        struct nvdla_gem_destroy_args destroy = { .handle = w_cache[i].packed_buf.handle };
+        struct nvdla_gem_destroy_args destroy = { .handle = w_cache[i].packed_buf.GEM_handle };
         ioctl(drm_fd, DRM_IOCTL_NVDLA_GEM_DESTROY, &destroy);
     }
 
